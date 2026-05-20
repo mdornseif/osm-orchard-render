@@ -25,14 +25,67 @@ import requests
 from PIL import Image, ImageDraw, ImageFont
 
 OVERPASS_URL = "https://overpass-api.de/api/interpreter"
-TILE_URL = "https://tile.openstreetmap.org/{z}/{x}/{y}.png"
 USER_AGENT = "osm-orchard-render/0.1 (https://github.com/; contact: local script)"
 TILE_SIZE = 256
+
+# Basemap providers. "xyz" basemaps are stitched from /z/x/y tiles; "wms" basemaps
+# fetch one GetMap image for the whole bbox at the requested pixel resolution.
+BASEMAPS: dict[str, dict] = {
+    "osm": {
+        "type": "xyz",
+        "url": "https://tile.openstreetmap.org/{z}/{x}/{y}.png",
+        "ext": "png",
+        "max_zoom": 19,
+        "attribution": "© OpenStreetMap contributors",
+    },
+    "nrw-dop": {
+        # Digitale Orthophotos NRW via WMS (max 5000x5000 per GetMap).
+        "type": "wms",
+        "url": "https://www.wms.nrw.de/geobasis/wms_nw_dop",
+        "layers": "nw_dop_rgb",
+        "format": "image/jpeg",
+        "ext": "jpg",
+        "max_zoom": 22,
+        "max_pixels": 5000,
+        "attribution": "Luftbild: © Geobasis NRW (dl-de/by-2-0)",
+    },
+    "nrw-vdop": {
+        # Vorläufige Orthophotos NRW (newest available imagery).
+        "type": "wms",
+        "url": "https://www.wms.nrw.de/geobasis/wms_nw_vdop",
+        "layers": "nw_vdop_rgb",
+        "format": "image/jpeg",
+        "ext": "jpg",
+        "max_zoom": 22,
+        "max_pixels": 5000,
+        "attribution": "Luftbild (vDOP): © Geobasis NRW (dl-de/by-2-0)",
+    },
+}
 
 
 # ---------------------------------------------------------------------------
 # Overpass
 # ---------------------------------------------------------------------------
+
+def overpass_post(query: str, retries: int = 4) -> dict:
+    """POST to Overpass with exponential-backoff retry on transient errors."""
+    last_exc: Exception | None = None
+    for attempt in range(retries):
+        try:
+            r = requests.post(OVERPASS_URL, data={"data": query},
+                              headers={"User-Agent": USER_AGENT}, timeout=180)
+            if r.status_code in (429, 502, 503, 504):
+                raise requests.HTTPError(f"{r.status_code} from Overpass")
+            r.raise_for_status()
+            return r.json()
+        except (requests.RequestException, ValueError) as exc:
+            last_exc = exc
+            wait = 4 * (2 ** attempt)
+            print(f"  Overpass attempt {attempt + 1} failed ({exc}); "
+                  f"retrying in {wait}s…", file=sys.stderr)
+            time.sleep(wait)
+    raise SystemExit(f"Overpass failed after {retries} attempts: {last_exc}")
+
 
 def fetch_way(way_id: int) -> list[tuple[float, float]]:
     query = f"""
@@ -40,10 +93,8 @@ def fetch_way(way_id: int) -> list[tuple[float, float]]:
     way({way_id});
     out geom;
     """
-    r = requests.post(OVERPASS_URL, data={"data": query},
-                      headers={"User-Agent": USER_AGENT}, timeout=120)
-    r.raise_for_status()
-    for el in r.json().get("elements", []):
+    data = overpass_post(query)
+    for el in data.get("elements", []):
         if el["type"] == "way" and el["id"] == way_id:
             return [(p["lat"], p["lon"]) for p in el.get("geometry", [])]
     raise SystemExit(f"Way {way_id} returned no geometry from Overpass.")
@@ -56,10 +107,8 @@ def fetch_trees_in_bbox(min_lat: float, min_lon: float,
     node[natural=tree]({min_lat},{min_lon},{max_lat},{max_lon});
     out body;
     """
-    r = requests.post(OVERPASS_URL, data={"data": query},
-                      headers={"User-Agent": USER_AGENT}, timeout=120)
-    r.raise_for_status()
-    return [el for el in r.json().get("elements", []) if el["type"] == "node"]
+    data = overpass_post(query)
+    return [el for el in data.get("elements", []) if el["type"] == "node"]
 
 
 def point_in_polygon(lat: float, lon: float,
@@ -113,12 +162,58 @@ def choose_zoom(min_lat: float, max_lat: float, min_lon: float, max_lon: float,
 # Tile fetching
 # ---------------------------------------------------------------------------
 
-def fetch_tile(session: requests.Session, z: int, x: int, y: int,
-               cache_dir: Path) -> Image.Image:
-    cache = cache_dir / f"{z}_{x}_{y}.png"
+def lonlat_to_mercator(lon: float, lat: float) -> tuple[float, float]:
+    """EPSG:4326 → EPSG:3857 (meters)."""
+    R = 6378137.0
+    x = math.radians(lon) * R
+    y = math.log(math.tan(math.pi / 4 + math.radians(lat) / 2)) * R
+    return x, y
+
+
+def fetch_wms(basemap: dict, min_lat: float, min_lon: float,
+              max_lat: float, max_lon: float, width: int, height: int,
+              cache_dir: Path) -> Image.Image:
+    """Single WMS GetMap request returning an RGBA image of (width, height)."""
+    cache_key = f"wms_{min_lat:.6f}_{min_lon:.6f}_{max_lat:.6f}_{max_lon:.6f}_{width}x{height}.{basemap['ext']}"
+    cache = cache_dir / cache_key
     if cache.exists():
         return Image.open(cache).convert("RGBA")
-    url = TILE_URL.format(z=z, x=x, y=y)
+    minx, miny = lonlat_to_mercator(min_lon, min_lat)
+    maxx, maxy = lonlat_to_mercator(max_lon, max_lat)
+    params = {
+        "service": "WMS",
+        "request": "GetMap",
+        "version": "1.3.0",
+        "layers": basemap["layers"],
+        "styles": "",
+        "format": basemap["format"],
+        "transparent": "false",
+        "crs": "EPSG:3857",
+        # WMS 1.3.0 projected-CRS axis order is X,Y.
+        "bbox": f"{minx},{miny},{maxx},{maxy}",
+        "width": str(width),
+        "height": str(height),
+    }
+    for attempt in range(3):
+        resp = requests.get(basemap["url"], params=params,
+                            headers={"User-Agent": USER_AGENT}, timeout=120)
+        if resp.status_code == 200 and resp.headers.get("Content-Type", "").startswith("image/"):
+            cache.write_bytes(resp.content)
+            return Image.open(io.BytesIO(resp.content)).convert("RGBA")
+        time.sleep(2 + attempt * 2)
+    raise SystemExit(
+        f"WMS GetMap failed: status={resp.status_code} "
+        f"content-type={resp.headers.get('Content-Type')} body={resp.text[:300]}"
+    )
+
+
+def fetch_tile(session: requests.Session, basemap: dict, z: int, x: int, y: int,
+               cache_dir: Path) -> Image.Image:
+    ext = basemap["ext"]
+    cache = cache_dir / f"{z}_{x}_{y}.{ext}"
+    if cache.exists():
+        return Image.open(cache).convert("RGBA")
+    url = basemap["url"].format(z=z, x=x, y=y)
     for attempt in range(3):
         resp = session.get(url, headers={"User-Agent": USER_AGENT}, timeout=30)
         if resp.status_code == 200:
@@ -131,7 +226,7 @@ def fetch_tile(session: requests.Session, z: int, x: int, y: int,
 
 def build_base_map(center_px: tuple[float, float], zoom: int,
                    tile_w: int, tile_h: int, scale: int,
-                   cache_dir: Path) -> Image.Image:
+                   basemap: dict, cache_dir: Path) -> Image.Image:
     """Stitch OSM tiles into an image sized (tile_w*scale, tile_h*scale).
 
     `center_px`, `tile_w`, `tile_h` are in *tile-pixel* coordinates at `zoom`.
@@ -158,7 +253,7 @@ def build_base_map(center_px: tuple[float, float], zoom: int,
                 continue
             txn = tx % n_max
             try:
-                tile = fetch_tile(session, zoom, txn, ty, cache_dir)
+                tile = fetch_tile(session, basemap, zoom, txn, ty, cache_dir)
             except Exception as e:
                 print(f"warn: tile {zoom}/{txn}/{ty} failed: {e}", file=sys.stderr)
                 continue
@@ -226,7 +321,12 @@ def rect_overlaps(a: tuple[int, int, int, int],
 
 def render(way_id: int, output: Path, max_width: int, max_height: int,
            padding_frac: float, force_zoom: int | None,
-           cache_dir: Path, scale: int) -> None:
+           cache_dir: Path, scale: int, basemap_key: str) -> None:
+    if basemap_key not in BASEMAPS:
+        raise SystemExit(f"unknown basemap '{basemap_key}'; choose from "
+                         f"{', '.join(BASEMAPS)}")
+    basemap = BASEMAPS[basemap_key]
+    is_aerial = basemap_key != "osm"
     print(f"Fetching way {way_id} from Overpass…", file=sys.stderr)
     polygon = fetch_way(way_id)
     print(f"  polygon: {len(polygon)} vertices", file=sys.stderr)
@@ -256,9 +356,11 @@ def render(way_id: int, output: Path, max_width: int, max_height: int,
     # Choose zoom against the *tile-pixel* budget (max canvas / scale).
     budget_w = max(64, max_width // scale)
     budget_h = max(64, max_height // scale)
+    max_z = basemap["max_zoom"]
     zoom = force_zoom if force_zoom is not None else choose_zoom(
-        min_lat, max_lat, min_lon, max_lon, budget_w, budget_h)
-    print(f"  zoom: {zoom}, scale: {scale}x", file=sys.stderr)
+        min_lat, max_lat, min_lon, max_lon, budget_w, budget_h, max_zoom=max_z)
+    print(f"  basemap: {basemap_key}, zoom: {zoom}, scale: {scale}x",
+          file=sys.stderr)
 
     # Tile-pixel bbox at chosen zoom.
     x0, y0 = lonlat_to_pixel(min_lon, max_lat, zoom)
@@ -275,27 +377,58 @@ def render(way_id: int, output: Path, max_width: int, max_height: int,
     canvas_left = center_px[0] - tile_w / 2
     canvas_top = center_px[1] - tile_h / 2
 
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    print("Fetching OSM tiles…", file=sys.stderr)
-    base = build_base_map(center_px, zoom, tile_w, tile_h, scale, cache_dir)
+    # Per-basemap cache subdirectory so OSM and aerial tiles don't collide.
+    bm_cache = cache_dir / basemap_key
+    bm_cache.mkdir(parents=True, exist_ok=True)
+    if basemap.get("type") == "wms":
+        # Recompute bbox in lat/lon from the canvas extent (so the WMS extent
+        # matches the projection used for overlays).
+        bx0_lon = (canvas_left) / (TILE_SIZE * (2 ** zoom)) * 360.0 - 180.0
+        bx1_lon = (canvas_left + tile_w) / (TILE_SIZE * (2 ** zoom)) * 360.0 - 180.0
+        def _y_to_lat(py: float) -> float:
+            n = TILE_SIZE * (2 ** zoom)
+            t = math.pi - 2 * math.pi * py / n
+            return math.degrees(math.atan(math.sinh(t)))
+        by0_lat = _y_to_lat(canvas_top)         # top (max lat)
+        by1_lat = _y_to_lat(canvas_top + tile_h) # bottom (min lat)
+        wms_w = width
+        wms_h = height
+        max_px = basemap.get("max_pixels", 5000)
+        if wms_w > max_px or wms_h > max_px:
+            print(f"  WMS cap: clamping {wms_w}x{wms_h} → {min(wms_w, max_px)}x{min(wms_h, max_px)}",
+                  file=sys.stderr)
+            wms_w = min(wms_w, max_px)
+            wms_h = min(wms_h, max_px)
+        print(f"Fetching {basemap_key} via WMS ({wms_w}x{wms_h})…", file=sys.stderr)
+        base = fetch_wms(basemap, by1_lat, bx0_lon, by0_lat, bx1_lon,
+                        wms_w, wms_h, bm_cache)
+        if base.size != (width, height):
+            base = base.resize((width, height), Image.LANCZOS)
+    else:
+        print(f"Fetching {basemap_key} tiles…", file=sys.stderr)
+        base = build_base_map(center_px, zoom, tile_w, tile_h, scale, basemap, bm_cache)
     proj = Projector(zoom=zoom, canvas_left_px=canvas_left,
                      canvas_top_px=canvas_top, scale=scale)
 
     draw = ImageDraw.Draw(base, "RGBA")
 
-    # Orchard polygon: fill on a transparent layer then alpha-composite.
+    # Orchard polygon: skip translucent fill on aerial (would muddy the image);
+    # use a bright outline that contrasts with both OSM and aerial.
     if len(polygon) >= 2:
         pts = [proj.project(lat, lon) for lat, lon in polygon]
-        overlay = Image.new("RGBA", base.size, (0, 0, 0, 0))
-        ImageDraw.Draw(overlay).polygon(pts, fill=(255, 215, 120, 60))
-        base.alpha_composite(overlay)
-        draw = ImageDraw.Draw(base, "RGBA")
-        draw.line(pts + [pts[0]], fill=(180, 110, 0, 255), width=4 * scale)
+        if not is_aerial:
+            overlay = Image.new("RGBA", base.size, (0, 0, 0, 0))
+            ImageDraw.Draw(overlay).polygon(pts, fill=(255, 215, 120, 60))
+            base.alpha_composite(overlay)
+            draw = ImageDraw.Draw(base, "RGBA")
+        outline = (255, 110, 0, 255) if is_aerial else (180, 110, 0, 255)
+        draw.line(pts + [pts[0]], fill=outline, width=4 * scale)
 
     # Trees + labels. Sizes scale with the supersample factor.
     font = load_font(18 * scale)
     ref_font = load_font(12 * scale)
     marker_r = 6 * scale
+    halo_alpha = 230 if is_aerial else 200
     placed_rects: list[tuple[int, int, int, int]] = []
     skipped = 0
     labeled = 0
@@ -330,7 +463,7 @@ def render(way_id: int, output: Path, max_width: int, max_height: int,
             if rect_overlaps(rect, placed_rects):
                 continue
             halo = Image.new("RGBA", base.size, (0, 0, 0, 0))
-            ImageDraw.Draw(halo).rectangle(rect, fill=(255, 255, 255, 200))
+            ImageDraw.Draw(halo).rectangle(rect, fill=(255, 255, 255, halo_alpha))
             base.alpha_composite(halo)
             draw = ImageDraw.Draw(base, "RGBA")
             draw.text((tx, ty), text, fill=color, font=font_)
@@ -341,7 +474,10 @@ def render(way_id: int, output: Path, max_width: int, max_height: int,
     for tree in trees_sorted:
         x, y = proj.project(tree["lat"], tree["lon"])
         inside = tree.get("_inside", True)
-        fill = (40, 120, 40, 230) if inside else (110, 150, 110, 220)
+        if is_aerial:
+            fill = (255, 230, 0, 240) if inside else (200, 200, 200, 220)
+        else:
+            fill = (40, 120, 40, 230) if inside else (110, 150, 110, 220)
         draw.ellipse(
             (x - marker_r, y - marker_r, x + marker_r, y + marker_r),
             fill=fill,
@@ -384,7 +520,9 @@ def render(way_id: int, output: Path, max_width: int, max_height: int,
     draw.text((margin + pad, margin + pad), title,
               fill=(20, 20, 20, 255), font=title_font)
 
-    attrib = "© OpenStreetMap contributors"
+    attrib = basemap["attribution"]
+    if is_aerial:
+        attrib += "  ·  Daten: © OpenStreetMap contributors"
     ab = draw.textbbox((0, 0), attrib, font=attrib_font)
     aw = ab[2] - ab[0]
     ah = ab[3] - ab[1]
@@ -416,11 +554,14 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--scale", type=int, default=2,
                    help="supersample factor for crisper labels/markers "
                         "(default 2; tiles are upscaled, vector overlays stay sharp)")
+    p.add_argument("--basemap", choices=list(BASEMAPS), default="osm",
+                   help="basemap source (default osm). "
+                        "nrw-dop/nrw-vdop = NRW aerial imagery (NRW areas only)")
     args = p.parse_args(argv)
     if args.scale < 1:
         p.error("--scale must be >= 1")
     render(args.way_id, args.output, args.width, args.height,
-           args.padding, args.zoom, args.cache_dir, args.scale)
+           args.padding, args.zoom, args.cache_dir, args.scale, args.basemap)
     return 0
 
 

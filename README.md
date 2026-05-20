@@ -28,6 +28,14 @@ einer Streuobstwiese in Deutschland:
 .venv/bin/python render_orchard.py 1373324442 --output example.png
 ```
 
+Mit NRW-Luftbild als Hintergrund ([`example_dop.png`](example_dop.png)):
+
+[![Beispiel mit NRW DOP](example_dop.png)](example_dop.png)
+
+```
+.venv/bin/python render_orchard.py 1373324442 --basemap nrw-dop --output example_dop.png
+```
+
 ## Die OSM-Way-ID einer Streuobstwiese finden
 
 Das Skript akzeptiert jede OSM-**Way-ID** für eine geschlossene Fläche
@@ -66,6 +74,7 @@ python render_orchard.py <way_id> [--output map.png]
                                   [--width 4000] [--height 4000]
                                   [--padding 0.04] [--zoom N]
                                   [--scale 2]
+                                  [--basemap osm|nrw-dop|nrw-vdop]
                                   [--cache-dir .tile_cache]
 ```
 
@@ -84,8 +93,18 @@ python render_orchard.py <way_id> [--output map.png]
   Vektor-Overlays werden jedoch nativ in höherer Auflösung gezeichnet —
   Beschriftungen bleiben also scharf, obwohl OSM bei Zoom 19 endet. Mit
   `--scale 1` erhältst du 1:1-Kachel-Pixel.
-- `--cache-dir` — Festplatten-Cache für Kacheln (Standard: `.tile_cache`).
-  Erneute Läufe sind dadurch schnell.
+- `--basemap` — Hintergrundkarte (Standard: `osm`):
+  - `osm` — Standard-OpenStreetMap-Kacheln.
+  - `nrw-dop` — NRW Digitale Orthophotos (Luftbild, validiert). Nur für
+    Flächen in Nordrhein-Westfalen. Bei Aktivierung wird das Polygon ohne
+    Füllung gezeichnet und Marker als gelbe Kreise ausgegeben, damit das
+    Luftbild gut lesbar bleibt.
+  - `nrw-vdop` — NRW Vorläufige Orthophotos (neueste, noch nicht validierte
+    Bilddaten). Hinweis: vDOP-Abdeckung ist sehr lückenhaft. Liefert der
+    Server für das Gebiet ein weißes Bild mit "vDOP"-Wasserzeichen statt
+    eines Luftbilds, gibt es noch keine vDOP-Daten — nutze dann `nrw-dop`.
+- `--cache-dir` — Festplatten-Cache für Kacheln/Luftbilder
+  (Standard: `.tile_cache`). Erneute Läufe sind dadurch schnell.
 
 ## Beschriftungen
 

@@ -1,2 +1,4 @@
 map.png
 .tile_cache/
+.claude/scheduled_tasks.lock
+*.png
