@@ -130,20 +130,28 @@ def fetch_tile(session: requests.Session, z: int, x: int, y: int,
 
 
 def build_base_map(center_px: tuple[float, float], zoom: int,
-                   width: int, height: int, cache_dir: Path) -> Image.Image:
-    """Stitch OSM tiles into an image of `width` x `height` centered on `center_px`."""
+                   tile_w: int, tile_h: int, scale: int,
+                   cache_dir: Path) -> Image.Image:
+    """Stitch OSM tiles into an image sized (tile_w*scale, tile_h*scale).
+
+    `center_px`, `tile_w`, `tile_h` are in *tile-pixel* coordinates at `zoom`.
+    The output canvas is `scale`x larger; each tile is resampled up to
+    `TILE_SIZE * scale` so the overall scene matches lat/lon at higher DPI.
+    """
     cx, cy = center_px
-    # Top-left pixel of canvas in global pixel coords.
-    left = cx - width / 2
-    top = cy - height / 2
+    left = cx - tile_w / 2
+    top = cy - tile_h / 2
     tile_x0 = int(math.floor(left / TILE_SIZE))
     tile_y0 = int(math.floor(top / TILE_SIZE))
-    tile_x1 = int(math.floor((left + width) / TILE_SIZE))
-    tile_y1 = int(math.floor((top + height) / TILE_SIZE))
+    tile_x1 = int(math.floor((left + tile_w) / TILE_SIZE))
+    tile_y1 = int(math.floor((top + tile_h) / TILE_SIZE))
 
-    canvas = Image.new("RGBA", (width, height), (255, 255, 255, 255))
+    out_w = tile_w * scale
+    out_h = tile_h * scale
+    canvas = Image.new("RGBA", (out_w, out_h), (255, 255, 255, 255))
     session = requests.Session()
     n_max = 2 ** zoom
+    eff_tile = TILE_SIZE * scale
     for tx in range(tile_x0, tile_x1 + 1):
         for ty in range(tile_y0, tile_y1 + 1):
             if ty < 0 or ty >= n_max:
@@ -154,8 +162,10 @@ def build_base_map(center_px: tuple[float, float], zoom: int,
             except Exception as e:
                 print(f"warn: tile {zoom}/{txn}/{ty} failed: {e}", file=sys.stderr)
                 continue
-            px = int(tx * TILE_SIZE - left)
-            py = int(ty * TILE_SIZE - top)
+            if scale != 1:
+                tile = tile.resize((eff_tile, eff_tile), Image.LANCZOS)
+            px = int((tx * TILE_SIZE - left) * scale)
+            py = int((ty * TILE_SIZE - top) * scale)
             canvas.paste(tile, (px, py), tile)
     return canvas
 
@@ -166,14 +176,15 @@ def build_base_map(center_px: tuple[float, float], zoom: int,
 
 @dataclass
 class Projector:
-    """Project (lat, lon) to canvas pixel coords."""
+    """Project (lat, lon) to canvas pixel coords (with scale factor)."""
     zoom: int
     canvas_left_px: float
     canvas_top_px: float
+    scale: int = 1
 
     def project(self, lat: float, lon: float) -> tuple[float, float]:
         gx, gy = lonlat_to_pixel(lon, lat, self.zoom)
-        return gx - self.canvas_left_px, gy - self.canvas_top_px
+        return (gx - self.canvas_left_px) * self.scale, (gy - self.canvas_top_px) * self.scale
 
 
 def load_font(size: int) -> ImageFont.FreeTypeFont:
@@ -215,7 +226,7 @@ def rect_overlaps(a: tuple[int, int, int, int],
 
 def render(way_id: int, output: Path, max_width: int, max_height: int,
            padding_frac: float, force_zoom: int | None,
-           cache_dir: Path) -> None:
+           cache_dir: Path, scale: int) -> None:
     print(f"Fetching way {way_id} from Overpass…", file=sys.stderr)
     polygon = fetch_way(way_id)
     print(f"  polygon: {len(polygon)} vertices", file=sys.stderr)
@@ -242,25 +253,33 @@ def render(way_id: int, output: Path, max_width: int, max_height: int,
     print(f"  trees: {n_inside} inside, {n_outside} outside", file=sys.stderr)
     trees = all_trees
 
+    # Choose zoom against the *tile-pixel* budget (max canvas / scale).
+    budget_w = max(64, max_width // scale)
+    budget_h = max(64, max_height // scale)
     zoom = force_zoom if force_zoom is not None else choose_zoom(
-        min_lat, max_lat, min_lon, max_lon, max_width, max_height)
-    print(f"  zoom: {zoom}", file=sys.stderr)
+        min_lat, max_lat, min_lon, max_lon, budget_w, budget_h)
+    print(f"  zoom: {zoom}, scale: {scale}x", file=sys.stderr)
 
-    # Compute canvas size that just fits the (padded) bbox at this zoom.
+    # Tile-pixel bbox at chosen zoom.
     x0, y0 = lonlat_to_pixel(min_lon, max_lat, zoom)
     x1, y1 = lonlat_to_pixel(max_lon, min_lat, zoom)
-    width = min(max_width, max(64, int(math.ceil(x1 - x0))))
-    height = min(max_height, max(64, int(math.ceil(y1 - y0))))
-    print(f"  canvas: {width}x{height}", file=sys.stderr)
+    tile_w = max(64, int(math.ceil(x1 - x0)))
+    tile_h = max(64, int(math.ceil(y1 - y0)))
+    tile_w = min(tile_w, budget_w)
+    tile_h = min(tile_h, budget_h)
+    width = tile_w * scale
+    height = tile_h * scale
+    print(f"  canvas: {width}x{height} (tile-px {tile_w}x{tile_h})", file=sys.stderr)
 
     center_px = ((x0 + x1) / 2, (y0 + y1) / 2)
-    canvas_left = center_px[0] - width / 2
-    canvas_top = center_px[1] - height / 2
+    canvas_left = center_px[0] - tile_w / 2
+    canvas_top = center_px[1] - tile_h / 2
 
     cache_dir.mkdir(parents=True, exist_ok=True)
     print("Fetching OSM tiles…", file=sys.stderr)
-    base = build_base_map(center_px, zoom, width, height, cache_dir)
-    proj = Projector(zoom=zoom, canvas_left_px=canvas_left, canvas_top_px=canvas_top)
+    base = build_base_map(center_px, zoom, tile_w, tile_h, scale, cache_dir)
+    proj = Projector(zoom=zoom, canvas_left_px=canvas_left,
+                     canvas_top_px=canvas_top, scale=scale)
 
     draw = ImageDraw.Draw(base, "RGBA")
 
@@ -271,11 +290,12 @@ def render(way_id: int, output: Path, max_width: int, max_height: int,
         ImageDraw.Draw(overlay).polygon(pts, fill=(255, 215, 120, 60))
         base.alpha_composite(overlay)
         draw = ImageDraw.Draw(base, "RGBA")
-        draw.line(pts + [pts[0]], fill=(180, 110, 0, 255), width=4)
+        draw.line(pts + [pts[0]], fill=(180, 110, 0, 255), width=4 * scale)
 
-    # Trees + labels.
-    font = load_font(18)
-    marker_r = 6
+    # Trees + labels. Sizes scale with the supersample factor.
+    font = load_font(18 * scale)
+    ref_font = load_font(12 * scale)
+    marker_r = 6 * scale
     placed_rects: list[tuple[int, int, int, int]] = []
     skipped = 0
     labeled = 0
@@ -285,31 +305,22 @@ def render(way_id: int, output: Path, max_width: int, max_height: int,
     cx_lon = (min_lon + max_lon) / 2
     trees_sorted = sorted(trees, key=lambda t: (t["lat"] - cx_lat) ** 2 + (t["lon"] - cx_lon) ** 2)
 
-    for tree in trees_sorted:
-        x, y = proj.project(tree["lat"], tree["lon"])
-        inside = tree.get("_inside", True)
-        fill = (40, 120, 40, 230) if inside else (110, 150, 110, 220)
-        draw.ellipse(
-            (x - marker_r, y - marker_r, x + marker_r, y + marker_r),
-            fill=fill,
-            outline=(255, 255, 255, 255),
-            width=2,
-        )
-        label = tree_label(tree.get("tags") or {})
-        if not label:
-            continue
-        # Measure text.
-        bbox = draw.textbbox((0, 0), label, font=font)
+    def place_text(text: str, x: float, y: float, font_, prefer_right: bool,
+                   color: tuple[int, int, int, int]) -> bool:
+        """Try to place `text` next to the marker at (x, y). Returns True if placed."""
+        nonlocal draw
+        bbox = draw.textbbox((0, 0), text, font=font_)
         tw = bbox[2] - bbox[0]
         th = bbox[3] - bbox[1]
-        # Try several offsets; pick the first that doesn't collide and is on-canvas.
-        offsets = [
-            (marker_r + 4, -th // 2),
-            (-(marker_r + 4) - tw, -th // 2),
-            (-(tw // 2), marker_r + 4),
-            (-(tw // 2), -(marker_r + 4) - th),
+        gap = 4 * scale
+        right_first = [
+            (marker_r + gap, -th // 2),
+            (-(marker_r + gap) - tw, -th // 2),
+            (-(tw // 2), marker_r + gap),
+            (-(tw // 2), -(marker_r + gap) - th),
         ]
-        placed = False
+        left_first = [right_first[1], right_first[0], right_first[2], right_first[3]]
+        offsets = right_first if prefer_right else left_first
         for ox, oy in offsets:
             tx = int(x + ox)
             ty = int(y + oy)
@@ -318,40 +329,70 @@ def render(way_id: int, output: Path, max_width: int, max_height: int,
                 continue
             if rect_overlaps(rect, placed_rects):
                 continue
-            # White halo box for legibility.
             halo = Image.new("RGBA", base.size, (0, 0, 0, 0))
             ImageDraw.Draw(halo).rectangle(rect, fill=(255, 255, 255, 200))
             base.alpha_composite(halo)
             draw = ImageDraw.Draw(base, "RGBA")
-            draw.text((tx, ty), label, fill=(20, 20, 20, 255), font=font)
+            draw.text((tx, ty), text, fill=color, font=font_)
             placed_rects.append(rect)
-            placed = True
-            labeled += 1
-            break
-        if not placed:
-            skipped += 1
+            return True
+        return False
 
-    # Title / attribution strip.
-    title_font = load_font(22)
-    attrib_font = load_font(14)
+    for tree in trees_sorted:
+        x, y = proj.project(tree["lat"], tree["lon"])
+        inside = tree.get("_inside", True)
+        fill = (40, 120, 40, 230) if inside else (110, 150, 110, 220)
+        draw.ellipse(
+            (x - marker_r, y - marker_r, x + marker_r, y + marker_r),
+            fill=fill,
+            outline=(255, 255, 255, 255),
+            width=2 * scale,
+        )
+        tags = tree.get("tags") or {}
+        label = tree_label(tags)
+        ref = tags.get("ref")
+        if label:
+            if place_text(label, x, y, font, prefer_right=True,
+                          color=(20, 20, 20, 255)):
+                labeled += 1
+                # Try to put the ref on the opposite (left) side, smaller font.
+                if ref:
+                    place_text(ref, x, y, ref_font, prefer_right=False,
+                               color=(80, 80, 80, 255))
+            else:
+                skipped += 1
+        elif ref:
+            # No loc_name but ref exists — show ref alone.
+            if place_text(ref, x, y, ref_font, prefer_right=True,
+                          color=(80, 80, 80, 255)):
+                labeled += 1
+            else:
+                skipped += 1
+
+    # Title / attribution strip (also scale-aware).
+    title_font = load_font(22 * scale)
+    attrib_font = load_font(14 * scale)
     title = (f"OSM way {way_id} — {n_inside} trees inside, {n_outside} outside "
              f"({labeled} labeled, {skipped} unplaced)")
     tb = draw.textbbox((0, 0), title, font=title_font)
-    pad = 8
+    pad = 8 * scale
+    margin = 10 * scale
     strip = Image.new("RGBA", (tb[2] - tb[0] + pad * 2, tb[3] - tb[1] + pad * 2),
                       (255, 255, 255, 220))
-    base.alpha_composite(strip, (10, 10))
+    base.alpha_composite(strip, (margin, margin))
     draw = ImageDraw.Draw(base, "RGBA")
-    draw.text((10 + pad, 10 + pad), title, fill=(20, 20, 20, 255), font=title_font)
+    draw.text((margin + pad, margin + pad), title,
+              fill=(20, 20, 20, 255), font=title_font)
 
     attrib = "© OpenStreetMap contributors"
     ab = draw.textbbox((0, 0), attrib, font=attrib_font)
     aw = ab[2] - ab[0]
     ah = ab[3] - ab[1]
-    a_strip = Image.new("RGBA", (aw + 12, ah + 8), (255, 255, 255, 220))
-    base.alpha_composite(a_strip, (base.size[0] - aw - 22, base.size[1] - ah - 18))
+    a_strip = Image.new("RGBA", (aw + 12 * scale, ah + 8 * scale), (255, 255, 255, 220))
+    base.alpha_composite(a_strip,
+                         (base.size[0] - aw - 22 * scale, base.size[1] - ah - 18 * scale))
     draw = ImageDraw.Draw(base, "RGBA")
-    draw.text((base.size[0] - aw - 16, base.size[1] - ah - 14),
+    draw.text((base.size[0] - aw - 16 * scale, base.size[1] - ah - 14 * scale),
               attrib, fill=(20, 20, 20, 255), font=attrib_font)
 
     base.convert("RGB").save(output, "PNG", optimize=True)
@@ -372,9 +413,14 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--zoom", type=int, default=None,
                    help="force tile zoom; default auto-fits the bbox")
     p.add_argument("--cache-dir", type=Path, default=Path(".tile_cache"))
+    p.add_argument("--scale", type=int, default=2,
+                   help="supersample factor for crisper labels/markers "
+                        "(default 2; tiles are upscaled, vector overlays stay sharp)")
     args = p.parse_args(argv)
+    if args.scale < 1:
+        p.error("--scale must be >= 1")
     render(args.way_id, args.output, args.width, args.height,
-           args.padding, args.zoom, args.cache_dir)
+           args.padding, args.zoom, args.cache_dir, args.scale)
     return 0
 
 
